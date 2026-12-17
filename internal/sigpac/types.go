@@ -83,14 +83,22 @@ func (b BBox) Array() [4]float64 {
 	return [4]float64{b.MinLon, b.MinLat, b.MaxLon, b.MaxLat}
 }
 
-// FormatOGC formats the bounding box in OGC API CRS84 order: minLon,minLat,maxLon,maxLat.
+// FormatOGC formats the bounding box in OGC API CRS84 order: minLon,minLat,maxLon,maxLat
+// using round-trip-safe fixed-point decimal notation so wire coordinates match validated values.
 func (b BBox) FormatOGC() string {
 	return fmt.Sprintf("%s,%s,%s,%s",
-		strconv.FormatFloat(b.MinLon, 'f', 6, 64),
-		strconv.FormatFloat(b.MinLat, 'f', 6, 64),
-		strconv.FormatFloat(b.MaxLon, 'f', 6, 64),
-		strconv.FormatFloat(b.MaxLat, 'f', 6, 64),
+		formatCoordDecimal(b.MinLon),
+		formatCoordDecimal(b.MinLat),
+		formatCoordDecimal(b.MaxLon),
+		formatCoordDecimal(b.MaxLat),
 	)
+}
+
+func formatCoordDecimal(v float64) string {
+	if v == 0 {
+		return "0"
+	}
+	return strconv.FormatFloat(v, 'f', -1, 64)
 }
 
 // SpatialQuery specifies spatial lookup parameters for parcels, crops, or landscape elements.
@@ -139,9 +147,9 @@ type CollectionSummary struct {
 	Title            string       `json:"title,omitempty"`
 	Description      string       `json:"description,omitempty"`
 	Keywords         []string     `json:"keywords,omitempty"`
-	SpatialBBox      [][4]float64 `json:"spatial_bbox,omitempty"`
+	SpatialBBox      [][]float64  `json:"spatial_bbox,omitempty"`
 	SpatialCRS       string       `json:"spatial_crs,omitempty"`
-	TemporalInterval [][2]string  `json:"temporal_interval,omitempty"`
+	TemporalInterval [][2]*string `json:"temporal_interval,omitempty"`
 }
 
 // CollectionsResult is the normalized output of GET /ogcapi/collections?f=json.

@@ -81,11 +81,16 @@ func TestStrictFlagParsingAndNegativeCoords(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/collections"):
 			_, _ = w.Write([]byte(`{"collections":[{"id":"recintos","title":"Recintos \u001b[31mSIGPAC\u202e"}]}`))
 		case strings.Contains(r.URL.Path, "/recintos/items"):
-			if r.URL.Query().Get("filter") == "dn_pk=404" {
+			flt := r.URL.Query().Get("filter")
+			if flt == "dn_pk=404" {
 				_, _ = w.Write([]byte(`{"type":"FeatureCollection","numberMatched":0,"numberReturned":0,"features":[]}`))
 				return
 			}
-			_, _ = w.Write([]byte(`{"type":"FeatureCollection","numberMatched":1,"numberReturned":1,"features":[{"type":"Feature","id":10,"geometry":{"type":"Point","coordinates":[-3.785,37.775]},"properties":{"dn_pk":10,"provincia":23,"municipio":900,"agregado":0,"zona":0,"poligono":1,"parcela":2,"recinto":3,"pendiente_media":5.5,"altitud":450}}]}`))
+			prov := "23"
+			if strings.HasPrefix(flt, "provincia=") {
+				prov = strings.TrimPrefix(flt, "provincia=")
+			}
+			_, _ = w.Write([]byte(`{"type":"FeatureCollection","numberMatched":1,"numberReturned":1,"features":[{"type":"Feature","id":10,"geometry":{"type":"Point","coordinates":[-3.785,37.775]},"properties":{"dn_pk":10,"provincia":` + prov + `,"municipio":900,"agregado":0,"zona":0,"poligono":1,"parcela":2,"recinto":3,"pendiente_media":5.5,"altitud":450}}]}`))
 		case strings.Contains(r.URL.Path, "/cultivo_declarado/items"):
 			_, _ = w.Write([]byte(`{"type":"FeatureCollection","numberMatched":1,"numberReturned":1,"features":[{"type":"Feature","id":20,"geometry":{"type":"Point","coordinates":[-3.785,37.775]},"properties":{"dn_pk":20,"provincia":23,"municipio":900,"parc_producto":101,"parc_sistexp":"S","parc_supcult":19000,"exp_num":"0100"}}]}`))
 		case strings.Contains(r.URL.Path, "/elementos_paisaje_"):

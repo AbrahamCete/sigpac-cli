@@ -11,9 +11,9 @@ salida estables (`0`, `1`, `2`, `3`). Compila binarios autónomos (`CGO_ENABLED=
 dependencias externas) para Linux, macOS y Windows; sigue su `README.md` para instalación local.
 
 No requiere clave de API, cuenta ni navegador, no guarda estado ni ficheros y solo ejecuta peticiones
-HTTP `GET` públicas de solo lectura. Bloquea redirecciones fuera del mismo origen (esquema, host y
-puerto), aplica tope de 16 MiB descomprimidos, no reintenta ante `403`/`429` y limita los reintentos
-transitorios (`503`/red) a uno respetando `Retry-After <= 5 s`.
+HTTP `GET` públicas de solo lectura. Bloquea redirecciones fuera del mismo origen o que alteren
+la ruta o los filtros de consulta, aplica tope de 16 MiB descomprimidos, no reintenta ante
+`403`/`429`/`500`/`502`/`504` y limita los reintentos transitorios (`503`/red) a uno respetando `Retry-After <= 5 s`.
 
 `sigpac mcp` expone un servidor MCP por stdio estrictamente de solo lectura (`readOnlyHint: true`,
 `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: true`) con cinco herramientas:
@@ -32,8 +32,8 @@ transitorios (`503`/red) a uno respetando `Retry-After <= 5 s`.
   es rápido en `recintos` y paisaje, pero en `cultivo_declarado` puede agotar tiempo en origen
   (se recomienda usar `--bbox` o `--lat/--lon`).
 - **Normalización honesta**: omite por defecto las matrices crudas de polígonos (expone tipo,
-  centroide y caja envolvente; opt-in con `--include-geometry`), conserva `number_matched`,
-  `number_returned` y atributos nulos sin fabricar ceros y advierte explícitamente ante truncado.
+  centroide ponderado con resta de huecos y caja envolvente; `--include-geometry` es solo JSON),
+  conserva `number_matched`, `number_returned` y atributos nulos sin fabricar ceros y advierte ante truncado o muestreo.
 - **Red y pruebas locales**: respeta `HTTP_PROXY`/`HTTPS_PROXY` hacia el origen oficial.
   `SIGPAC_BASE_URL` está restringido a hosts loopback (`localhost`, `127.0.0.1`, `[::1]`) sin proxy y
   con marcador exclusivo loopback; si se define vacío o con espacios falla en cerrado (código `2`).

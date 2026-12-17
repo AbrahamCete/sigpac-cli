@@ -27,6 +27,8 @@ const (
 	eofDrainTimeout             = 5 * time.Second
 	defaultWriteShutdownTimeout = 150 * time.Millisecond
 	writerQueueCapacity         = maxInflightToolCalls + 16
+	defaultMaxToolResponseBytes = 2 << 20 // 2 MiB compact per-result budget
+	defaultMaxQueuedOutputBytes = 4 << 20 // 4 MiB aggregate queued output byte budget
 	maxJSONValidationDepth      = 64
 )
 
@@ -102,6 +104,8 @@ type serveOptions struct {
 	toolTimeout          time.Duration
 	eofDrainTimeout      time.Duration
 	writeShutdownTimeout time.Duration
+	maxToolResponseBytes int
+	maxQueuedOutputBytes int
 }
 
 func defaultServeOptions() serveOptions {
@@ -109,6 +113,127 @@ func defaultServeOptions() serveOptions {
 		toolTimeout:          defaultToolTimeout,
 		eofDrainTimeout:      eofDrainTimeout,
 		writeShutdownTimeout: defaultWriteShutdownTimeout,
+		maxToolResponseBytes: defaultMaxToolResponseBytes,
+		maxQueuedOutputBytes: defaultMaxQueuedOutputBytes,
+	}
+}
+
+type outboundFrame struct {
+	payload []byte
+	onDone  func()
+}
+
+type outboundQueue struct {
+	mu       sync.Mutex
+	maxCount int
+	maxBytes int
+	frames   []outboundFrame
+	bytes    int
+	closed   bool
+	spaceCh  chan struct{}
+	itemCh   chan struct{}
+}
+
+func newOutboundQueue(maxCount, maxBytes int) *outboundQueue {
+	return &outboundQueue{
+		maxCount: maxCount,
+		maxBytes: maxBytes,
+		spaceCh:  make(chan struct{}),
+		itemCh:   make(chan struct{}),
+	}
+}
+
+func (q *outboundQueue) push(ctx context.Context, stallTimeout time.Duration, f outboundFrame) error {
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+
+	for {
+		q.mu.Lock()
+		if q.closed {
+			q.mu.Unlock()
+			return io.ErrClosedPipe
+		}
+		if len(q.frames) == 0 || (len(q.frames) < q.maxCount && q.bytes+len(f.payload) <= q.maxBytes) {
+			q.frames = append(q.frames, f)
+			q.bytes += len(f.payload)
+			close(q.itemCh)
+			q.itemCh = make(chan struct{})
+			q.mu.Unlock()
+			return nil
+		}
+		waitCh := q.spaceCh
+		q.mu.Unlock()
+
+		if timer == nil {
+			timer = time.NewTimer(stallTimeout)
+		}
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return errors.New("stdout write backpressure timed out")
+		}
+	}
+}
+
+func (q *outboundQueue) pop() (outboundFrame, bool) {
+	for {
+		q.mu.Lock()
+		if len(q.frames) > 0 {
+			f := q.frames[0]
+			q.frames[0] = outboundFrame{}
+			q.frames = q.frames[1:]
+			q.bytes -= len(f.payload)
+			close(q.spaceCh)
+			q.spaceCh = make(chan struct{})
+			q.mu.Unlock()
+			return f, true
+		}
+		if q.closed {
+			q.mu.Unlock()
+			return outboundFrame{}, false
+		}
+		waitCh := q.itemCh
+		q.mu.Unlock()
+		<-waitCh
+	}
+}
+
+func (q *outboundQueue) close() {
+	q.mu.Lock()
+	if !q.closed {
+		q.closed = true
+		close(q.spaceCh)
+		q.spaceCh = make(chan struct{})
+		close(q.itemCh)
+		q.itemCh = make(chan struct{})
+	}
+	q.mu.Unlock()
+}
+
+func (q *outboundQueue) drainOnAbort() {
+	q.mu.Lock()
+	if !q.closed {
+		q.closed = true
+		close(q.spaceCh)
+		q.spaceCh = make(chan struct{})
+		close(q.itemCh)
+		q.itemCh = make(chan struct{})
+	}
+	rem := q.frames
+	q.frames = nil
+	q.bytes = 0
+	q.mu.Unlock()
+
+	for _, f := range rem {
+		if f.onDone != nil {
+			f.onDone()
+		}
 	}
 }
 
@@ -133,6 +258,12 @@ func serveStdio(ctx context.Context, client *sigpac.Client, version string, stdi
 	if opts.writeShutdownTimeout <= 0 {
 		opts.writeShutdownTimeout = defaultWriteShutdownTimeout
 	}
+	if opts.maxToolResponseBytes <= 0 {
+		opts.maxToolResponseBytes = defaultMaxToolResponseBytes
+	}
+	if opts.maxQueuedOutputBytes <= 0 {
+		opts.maxQueuedOutputBytes = defaultMaxQueuedOutputBytes
+	}
 
 	sessionCtx, sessionCancel := context.WithCancel(ctx)
 	defer sessionCancel()
@@ -152,20 +283,29 @@ func serveStdio(ctx context.Context, client *sigpac.Client, version string, stdi
 		return fatalWriteErr
 	}
 
-	outCh := make(chan []byte, writerQueueCapacity)
+	outQ := newOutboundQueue(writerQueueCapacity, opts.maxQueuedOutputBytes)
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
-		for payload := range outCh {
-			if _, err := stdout.Write(payload); err != nil {
+		for {
+			frame, ok := outQ.pop()
+			if !ok {
+				return
+			}
+			_, err := stdout.Write(frame.payload)
+			if frame.onDone != nil {
+				frame.onDone()
+			}
+			if err != nil {
 				setWriteErr(err)
 				sessionCancel()
+				outQ.drainOnAbort()
 				return
 			}
 		}
 	}()
 
-	send := func(resp rpcResponse) error {
+	sendFrame := func(resp rpcResponse, onDone func()) error {
 		if err := getWriteErr(); err != nil {
 			return err
 		}
@@ -176,17 +316,26 @@ func serveStdio(ctx context.Context, client *sigpac.Client, version string, stdi
 			return err
 		}
 		payload := buf.Bytes()
-		select {
-		case outCh <- payload:
-			return nil
-		case <-writerDone:
-			if err := getWriteErr(); err != nil {
+		err := outQ.push(sessionCtx, opts.eofDrainTimeout, outboundFrame{
+			payload: payload,
+			onDone:  onDone,
+		})
+		if err != nil {
+			if werr := getWriteErr(); werr != nil {
+				return werr
+			}
+			if sessionCtx.Err() == nil {
+				setWriteErr(err)
+				sessionCancel()
 				return err
 			}
-			return io.ErrClosedPipe
-		case <-sessionCtx.Done():
-			return getWriteErr()
+			return nil
 		}
+		return nil
+	}
+
+	send := func(resp rpcResponse) error {
+		return sendFrame(resp, nil)
 	}
 
 	events := make(chan readEvent, 1)
@@ -199,24 +348,18 @@ func serveStdio(ctx context.Context, client *sigpac.Client, version string, stdi
 	var wg sync.WaitGroup
 	initialized := false
 
-	waitWorkers := func(deadline time.Time, boundedDrain bool) {
+	waitWorkers := func(drain time.Duration) {
 		done := make(chan struct{})
 		go func() {
 			wg.Wait()
 			close(done)
 		}()
-		if !boundedDrain {
+		if drain <= 0 {
 			sessionCancel()
 			<-done
 			return
 		}
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			sessionCancel()
-			<-done
-			return
-		}
-		timer := time.NewTimer(remaining)
+		timer := time.NewTimer(drain)
 		defer timer.Stop()
 		select {
 		case <-done:
@@ -224,47 +367,32 @@ func serveStdio(ctx context.Context, client *sigpac.Client, version string, stdi
 			sessionCancel()
 			<-done
 		case <-timer.C:
+			// Cancel remaining slow upstream work on EOF drain expiry; this is a clean
+			// worker cancellation, not a stdout failure.
 			sessionCancel()
 			<-done
 		}
 	}
 
-	shutdown := func(drain time.Duration) error {
-		boundedDrain := drain > 0
-		var deadline time.Time
-		if boundedDrain {
-			deadline = time.Now().Add(drain)
-		}
-		waitWorkers(deadline, boundedDrain)
-		close(outCh)
+	shutdown := func(eofDrain time.Duration) error {
+		waitWorkers(eofDrain)
+		outQ.close()
 
-		if boundedDrain && ctx.Err() == nil {
-			remaining := time.Until(deadline)
-			if remaining > 0 {
-				timer := time.NewTimer(remaining)
-				defer timer.Stop()
-				select {
-				case <-writerDone:
-					return getWriteErr()
-				case <-ctx.Done():
-				case <-timer.C:
-					sessionCancel()
-					if werr := getWriteErr(); werr != nil {
-						return werr
-					}
-					return errors.New("stdout flush timed out during EOF shutdown")
+		if eofDrain > 0 && ctx.Err() == nil && getWriteErr() == nil {
+			// Give stdout its own dedicated flush window independent of worker drain time.
+			flushTimer := time.NewTimer(eofDrain)
+			defer flushTimer.Stop()
+			select {
+			case <-writerDone:
+				return getWriteErr()
+			case <-ctx.Done():
+			case <-flushTimer.C:
+				sessionCancel()
+				outQ.drainOnAbort()
+				if werr := getWriteErr(); werr != nil {
+					return werr
 				}
-			} else {
-				select {
-				case <-writerDone:
-					return getWriteErr()
-				default:
-					sessionCancel()
-					if werr := getWriteErr(); werr != nil {
-						return werr
-					}
-					return errors.New("stdout flush timed out during EOF shutdown")
-				}
+				return errors.New("stdout flush timed out during EOF shutdown")
 			}
 		}
 
@@ -273,6 +401,7 @@ func serveStdio(ctx context.Context, client *sigpac.Client, version string, stdi
 		select {
 		case <-writerDone:
 		case <-timer.C:
+			outQ.drainOnAbort()
 		}
 		return getWriteErr()
 	}
@@ -331,6 +460,15 @@ func serveStdio(ctx context.Context, client *sigpac.Client, version string, stdi
 			}
 			continue
 		}
+		if sigpac.HasUnpairedSurrogateEscape(trimmed) {
+			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: unpaired UTF-16 surrogate escape"}}); err != nil {
+				if werr := shutdown(0); werr != nil {
+					return werr
+				}
+				return err
+			}
+			continue
+		}
 		if trimmed[0] != '{' {
 			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: expected JSON object"}}); err != nil {
 				if werr := shutdown(0); werr != nil {
@@ -344,6 +482,24 @@ func serveStdio(ctx context.Context, client *sigpac.Client, version string, stdi
 		raw, err := parseObjectNoDuplicateKeys(trimmed)
 		if err != nil {
 			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + err.Error()}}); err != nil {
+				if werr := shutdown(0); werr != nil {
+					return werr
+				}
+				return err
+			}
+			continue
+		}
+		if _, hasResult := raw["result"]; hasResult {
+			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: conflicting JSON-RPC envelope fields (unexpected result)"}}); err != nil {
+				if werr := shutdown(0); werr != nil {
+					return werr
+				}
+				return err
+			}
+			continue
+		}
+		if _, hasErr := raw["error"]; hasErr {
+			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: conflicting JSON-RPC envelope fields (unexpected error)"}}); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -579,13 +735,22 @@ func serveStdio(ctx context.Context, client *sigpac.Client, version string, stdi
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				var releaseOnce sync.Once
+				releaseID := func() {
+					releaseOnce.Do(func() {
+						inflightMu.Lock()
+						if cur, exists := inflight[idKey]; exists && cur.token == tok {
+							delete(inflight, idKey)
+						}
+						inflightMu.Unlock()
+					})
+				}
+				enqueued := false
 				defer func() {
 					cancel()
-					inflightMu.Lock()
-					if cur, exists := inflight[idKey]; exists && cur.token == tok {
-						delete(inflight, idKey)
+					if !enqueued {
+						releaseID()
 					}
-					inflightMu.Unlock()
 				}()
 
 				select {
@@ -593,33 +758,41 @@ func serveStdio(ctx context.Context, client *sigpac.Client, version string, stdi
 					defer func() { <-sem }()
 				case <-reqCtx.Done():
 					if !clientCanceled.Load() && sessionCtx.Err() == nil && errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
-						_ = send(toolJSONResponse(idCopy, map[string]any{
+						resp := toolJSONResponseBudget(idCopy, map[string]any{
 							"error": map[string]any{
 								"code":    "timeout",
 								"message": "tool call timed out waiting for execution slot",
 							},
-						}, true))
+						}, true, opts.maxToolResponseBytes)
+						if err := sendFrame(resp, releaseID); err == nil {
+							enqueued = true
+						}
 					}
 					return
 				}
 
-				resp := handleToolCall(reqCtx, client, idCopy, paramsCopy)
+				resp := handleToolCall(reqCtx, client, idCopy, paramsCopy, opts.maxToolResponseBytes)
 				if clientCanceled.Load() || sessionCtx.Err() != nil {
 					return
 				}
 				if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
-					_ = send(toolJSONResponse(idCopy, map[string]any{
+					timeoutResp := toolJSONResponseBudget(idCopy, map[string]any{
 						"error": map[string]any{
 							"code":    "timeout",
 							"message": "tool call timed out",
 						},
-					}, true))
+					}, true, opts.maxToolResponseBytes)
+					if err := sendFrame(timeoutResp, releaseID); err == nil {
+						enqueued = true
+					}
 					return
 				}
 				if reqCtx.Err() != nil {
 					return
 				}
-				_ = send(resp)
+				if err := sendFrame(resp, releaseID); err == nil {
+					enqueued = true
+				}
 			}()
 
 		default:
@@ -875,7 +1048,7 @@ func validateJSONStreaming(ctx context.Context, raw []byte, maxDepth int) error 
 		if delim, ok := tok.(json.Delim); ok {
 			switch delim {
 			case '{':
-				if len(stack) > maxDepth {
+				if len(stack) >= maxDepth {
 					return errors.New("JSON nesting depth exceeded")
 				}
 				sawRoot = true
@@ -885,7 +1058,7 @@ func validateJSONStreaming(ctx context.Context, raw []byte, maxDepth int) error 
 					seenKeys:  make(map[string]struct{}),
 				})
 			case '[':
-				if len(stack) > maxDepth {
+				if len(stack) >= maxDepth {
 					return errors.New("JSON nesting depth exceeded")
 				}
 				sawRoot = true
@@ -1318,23 +1491,43 @@ func decodeBBoxArg(raw json.RawMessage) (*sigpac.BBox, error) {
 	if len(trimmed) == 0 || trimmed[0] != '[' {
 		return nil, errors.New("argument \"bbox\" must be a 4-number array [minLon, minLat, maxLon, maxLat]")
 	}
-	var elems []json.RawMessage
-	if err := json.Unmarshal(trimmed, &elems); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
 		return nil, errors.New("argument \"bbox\" must be a 4-number array [minLon, minLat, maxLon, maxLat]")
 	}
-	if len(elems) != 4 {
+	if d, ok := tok.(json.Delim); !ok || d != '[' {
+		return nil, errors.New("argument \"bbox\" must be a 4-number array [minLon, minLat, maxLon, maxLat]")
+	}
+	var parts [4][]byte
+	count := 0
+	for dec.More() {
+		if count >= 4 {
+			return nil, errors.New("argument \"bbox\" must contain exactly 4 numbers [minLon, minLat, maxLon, maxLat]")
+		}
+		var elem json.RawMessage
+		if err := dec.Decode(&elem); err != nil {
+			return nil, errors.New("argument \"bbox\" must be a 4-number array [minLon, minLat, maxLon, maxLat]")
+		}
+		parts[count] = trimJSONWhitespace(elem)
+		count++
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, errors.New("argument \"bbox\" must be a 4-number array [minLon, minLat, maxLon, maxLat]")
+	}
+	if d, ok := endTok.(json.Delim); !ok || d != ']' {
+		return nil, errors.New("argument \"bbox\" must be a 4-number array [minLon, minLat, maxLon, maxLat]")
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, errors.New("argument \"bbox\" had unexpected trailing tokens")
+	}
+	if count != 4 {
 		return nil, errors.New("argument \"bbox\" must contain exactly 4 numbers [minLon, minLat, maxLon, maxLat]")
 	}
-	var vals [4]float64
-	for i, e := range elems {
-		v, err := decodeFloat(e, fmt.Sprintf("bbox[%d]", i))
-		if err != nil {
-			return nil, err
-		}
-		vals[i] = v
-	}
-	b := sigpac.BBox{MinLon: vals[0], MinLat: vals[1], MaxLon: vals[2], MaxLat: vals[3]}
-	if err := sigpac.ValidateBBox(b); err != nil {
+	b, err := sigpac.ParseBBoxDecimals(parts)
+	if err != nil {
 		return nil, err
 	}
 	return &b, nil
@@ -1349,22 +1542,33 @@ func decodeSpatialArgs(fields map[string]json.RawMessage, allowPagingAndGeom boo
 		}
 		sq.BBox = b
 	}
-	if r, ok := fields["lat"]; ok {
-		v, err := decodeFloat(r, "lat")
+	latRaw, hasLat := fields["lat"]
+	lonRaw, hasLon := fields["lon"]
+	if hasLat && hasLon {
+		lat, lon, err := sigpac.ValidateSpainCoordDecimals(trimJSONWhitespace(latRaw), trimJSONWhitespace(lonRaw))
 		if err != nil {
 			return sq, err
 		}
-		sq.Lat = &v
-	}
-	if r, ok := fields["lon"]; ok {
-		v, err := decodeFloat(r, "lon")
-		if err != nil {
-			return sq, err
+		sq.Lat = &lat
+		sq.Lon = &lon
+	} else {
+		if hasLat {
+			v, err := decodeFloat(latRaw, "lat")
+			if err != nil {
+				return sq, err
+			}
+			sq.Lat = &v
 		}
-		sq.Lon = &v
+		if hasLon {
+			v, err := decodeFloat(lonRaw, "lon")
+			if err != nil {
+				return sq, err
+			}
+			sq.Lon = &v
+		}
 	}
 	if r, ok := fields["radius_m"]; ok {
-		v, err := decodeFloat(r, "radius_m")
+		v, err := sigpac.ValidateRadiusDecimal(trimJSONWhitespace(r))
 		if err != nil {
 			return sq, err
 		}
@@ -1401,11 +1605,15 @@ func invalidParamsError(id json.RawMessage, msg string) rpcResponse {
 }
 
 func toolJSONResponse(id json.RawMessage, payload any, isError bool) rpcResponse {
-	b, err := json.MarshalIndent(payload, "", "  ")
+	return toolJSONResponseBudget(id, payload, isError, defaultMaxToolResponseBytes)
+}
+
+func toolJSONResponseBudget(id json.RawMessage, payload any, isError bool, maxBytes int) rpcResponse {
+	b, err := json.Marshal(payload)
 	if err != nil {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32603, Message: "failed to encode tool response"}}
 	}
-	return rpcResponse{
+	resp := rpcResponse{
 		JSONRPC: "2.0",
 		ID:      id,
 		Result: toolCallResult{
@@ -1413,6 +1621,26 @@ func toolJSONResponse(id json.RawMessage, payload any, isError bool) rpcResponse
 			IsError: isError,
 		},
 	}
+	if !isError && maxBytes > 0 {
+		// Check encoded wire envelope size (including JSON string escaping of tool text).
+		if envBytes, merr := json.Marshal(resp); merr == nil && len(envBytes) > maxBytes {
+			errPayload, _ := json.Marshal(map[string]any{
+				"error": map[string]any{
+					"code":    "response_too_large",
+					"message": fmt.Sprintf("tool response exceeded the %d-byte MCP output budget; narrow the bbox, reduce limit, or omit include_geometry", maxBytes),
+				},
+			})
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      id,
+				Result: toolCallResult{
+					Content: []toolContent{{Type: "text", Text: string(errPayload)}},
+					IsError: true,
+				},
+			}
+		}
+	}
+	return resp
 }
 
 func mapDomainError(id json.RawMessage, err error) rpcResponse {
@@ -1465,7 +1693,7 @@ func mapDomainError(id json.RawMessage, err error) rpcResponse {
 	}, true)
 }
 
-func handleToolCall(ctx context.Context, client *sigpac.Client, id json.RawMessage, rawParams json.RawMessage) rpcResponse {
+func handleToolCall(ctx context.Context, client *sigpac.Client, id json.RawMessage, rawParams json.RawMessage, maxResponseBytes int) rpcResponse {
 	trimmed := trimJSONWhitespace(rawParams)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid tools/call params: expected JSON object"}}
@@ -1504,7 +1732,7 @@ func handleToolCall(ctx context.Context, client *sigpac.Client, id json.RawMessa
 		if err != nil {
 			return mapDomainError(id, err)
 		}
-		return toolJSONResponse(id, res, false)
+		return toolJSONResponseBudget(id, res, false, maxResponseBytes)
 
 	case "sigpac_find_parcels":
 		allowed := map[string]bool{
@@ -1535,7 +1763,7 @@ func handleToolCall(ctx context.Context, client *sigpac.Client, id json.RawMessa
 		if err != nil {
 			return mapDomainError(id, err)
 		}
-		return toolJSONResponse(id, res, false)
+		return toolJSONResponseBudget(id, res, false, maxResponseBytes)
 
 	case "sigpac_find_crops":
 		allowed := map[string]bool{
@@ -1557,7 +1785,7 @@ func handleToolCall(ctx context.Context, client *sigpac.Client, id json.RawMessa
 		if err != nil {
 			return mapDomainError(id, err)
 		}
-		return toolJSONResponse(id, res, false)
+		return toolJSONResponseBudget(id, res, false, maxResponseBytes)
 
 	case "sigpac_find_landscape":
 		allowed := map[string]bool{
@@ -1590,7 +1818,7 @@ func handleToolCall(ctx context.Context, client *sigpac.Client, id json.RawMessa
 		if err != nil {
 			return mapDomainError(id, err)
 		}
-		return toolJSONResponse(id, res, false)
+		return toolJSONResponseBudget(id, res, false, maxResponseBytes)
 
 	case "sigpac_count_features":
 		allowed := map[string]bool{
@@ -1634,7 +1862,7 @@ func handleToolCall(ctx context.Context, client *sigpac.Client, id json.RawMessa
 		if err != nil {
 			return mapDomainError(id, err)
 		}
-		return toolJSONResponse(id, res, false)
+		return toolJSONResponseBudget(id, res, false, maxResponseBytes)
 
 	default:
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: fmt.Sprintf("unknown tool: %s", toolName)}}

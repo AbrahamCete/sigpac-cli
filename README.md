@@ -16,8 +16,8 @@ Standalone, zero-dependency Go CLI and strictly read-only stdio MCP server for S
   - Caps point radius (`1..1000 m`, default `100 m`) and CRS84 bounding box span (`<= 0.05° x 0.05°`) so responses remain fast (~0.2s) and bounded.
   - Never constructs compound CQL `provincia AND municipio` queries or unindexed ad-hoc parameters that time out upstream.
 - **Compact & honest GeoJSON normalization**:
-  - Omits raw polygon coordinate arrays by default, computing `geometry.type`, `geometry.centroid` (`[lon, lat]`), `geometry.bbox` (`[minLon, minLat, maxLon, maxLat]`), and `geometry.vertex_count`. Pass `--include-geometry` / `include_geometry: true` to opt in to raw GeoJSON geometries.
-  - Preserves `number_matched`, `number_returned`, and nullable attributes (`pendiente_media`, `altitud`, `parc_producto`, `parc_supcult`, etc.) as optional fields without ever fabricating `0`, and emits explicit truncation warnings when `number_matched > number_returned`.
+  - Omits raw polygon coordinate arrays by default, computing `geometry.type`, `geometry.centroid` (`[lon, lat]`, numerically stable local-origin area/length-weighted with polygon interior hole subtraction), `geometry.bbox` (`[minLon, minLat, maxLon, maxLat]`), and `geometry.vertex_count`. Pass `--include-geometry` (JSON-only; cannot be combined with `--human`) / `include_geometry: true` to opt in to raw GeoJSON geometries.
+  - Preserves `number_matched`, `number_returned`, open temporal extent endpoints (`null`), and nullable attributes (`pendiente_media`, `altitud`, `parc_producto`, `parc_supcult`, etc.) without fabricating `0`, emits explicit truncation warnings when `number_matched > number_returned` (or `rel=next` is present), and emits explicit sample warnings on `count` responses.
 - **JSON-first CLI & hardened MCP server**:
   - Structured JSON output on stdout for all data commands and `version`, terminal-safe sanitized `--human` tables (stripping ANSI/C1/BiDi control characters), plain-text `help`, and stable exit codes (`0`, `1`, `2`, `3`).
   - `sigpac mcp` serves a hardened JSON-RPC 2.0 stdio MCP server exposing 5 read-only tools.
@@ -49,7 +49,7 @@ sigpac parcel --lat 37.775 --lon -3.785 --radius-m 200 --limit 5
 # Find agricultural enclosures by CRS84 bounding box (minLon,minLat,maxLon,maxLat)
 sigpac parcel --bbox -3.79,37.77,-3.78,37.78 --limit 5 --human
 
-# Fetch one agricultural enclosure by exact SIGPAC primary key (dn_pk)
+# Fetch one agricultural enclosure by exact SIGPAC primary key (dn_pk; JSON-only --include-geometry)
 sigpac parcel --dn-pk 233788127 --include-geometry
 
 # Find declared crops within a small bounding box
@@ -112,7 +112,7 @@ Exposed read-only tools (`readOnlyHint: true`, `destructiveHint: false`, `idempo
 - **Upstream limitations**:
   - The SIGPAC OGC API Features deployment (`v0.21.0`) exposes `recintos` with enclosure hierarchy (`provincia`, `municipio`, `agregado`, `zona`, `poligono`, `parcela`, `recinto`), `pendiente_media`, and `altitud`; optional attributes not present in a response are omitted rather than fabricated.
   - Single-province CQL filtering (`filter=provincia=<1..52>`) responds quickly on `recintos` and the three `elementos_paisaje_*` layers, whereas `cultivo_declarado` may time out upstream on province-wide CQL scans; prefer spatial `--bbox` or `--lat/--lon` queries for `cultivo_declarado`.
-  - Cross-scheme, cross-host, and cross-port redirects are blocked; responses are capped at 16 MiB decompressed; HTTP `403`/`429` fail immediately without retry; transient `503`/network errors retry at most once respecting `Retry-After <= 5s`.
+  - Cross-scheme, cross-host, cross-port, and route/query-altering redirects are blocked; responses are capped at 16 MiB decompressed; HTTP `403`/`429` and `500`/`502`/`504` fail without retry; transient `503`/network errors retry at most once respecting valid `Retry-After <= 5s`.
 
 ## Software License
 

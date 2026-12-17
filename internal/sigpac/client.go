@@ -1,14 +1,17 @@
 package sigpac
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -278,8 +281,9 @@ func canonicalPort(u *url.URL) string {
 	return "80"
 }
 
-// makeRedirectChecker enforces strict 3-tuple RFC 6454 origin parity (scheme, host, port)
-// without leaking raw upstream URLs in error messages.
+// makeRedirectChecker enforces strict 3-tuple RFC 6454 origin parity (scheme, host, port),
+// rejects credentials, and verifies that redirects preserve the approved route path and
+// normalized query parameters so safety guards (bbox, filter, limit) cannot be stripped.
 func makeRedirectChecker(baseRaw string) func(req *http.Request, via []*http.Request) error {
 	baseU, _ := url.Parse(baseRaw)
 	loopbackBase := baseU != nil && isLoopbackHost(baseU.Hostname())
@@ -303,6 +307,15 @@ func makeRedirectChecker(baseRaw string) func(req *http.Request, via []*http.Req
 		if req.URL.User != nil {
 			return &nonRetryableError{err: &UpstreamError{Message: "upstream redirect contained credentials (blocked)"}}
 		}
+		if len(via) > 0 && via[0].URL != nil {
+			initURL := via[0].URL
+			if cleanRedirectPath(req.URL.Path) != cleanRedirectPath(initURL.Path) {
+				return &nonRetryableError{err: &UpstreamError{Message: "upstream redirect altered approved API route (blocked)"}}
+			}
+			if req.URL.Query().Encode() != initURL.Query().Encode() {
+				return &nonRetryableError{err: &UpstreamError{Message: "upstream redirect altered approved query parameters (blocked)"}}
+			}
+		}
 		req.URL.Scheme = strings.ToLower(req.URL.Scheme)
 		if loopbackBase {
 			canonHost := canonicalLoopbackHost(req.URL.Hostname())
@@ -316,6 +329,27 @@ func makeRedirectChecker(baseRaw string) func(req *http.Request, via []*http.Req
 		}
 		return nil
 	}
+}
+
+func cleanRedirectPath(p string) string {
+	if p == "" {
+		return "/"
+	}
+	cleaned := path.Clean(p)
+	if cleaned != "/" {
+		cleaned = strings.TrimRight(cleaned, "/")
+	}
+	return cleaned
+}
+
+func safeAddInt(a, b int) (int, bool) {
+	if b > 0 && a > math.MaxInt-b {
+		return 0, false
+	}
+	if b < 0 && a < math.MinInt-b {
+		return 0, false
+	}
+	return a + b, true
 }
 
 func (c *Client) ogcEndpoint(pathSuffix string, params url.Values) string {
@@ -350,13 +384,19 @@ func (c *Client) FindParcels(ctx context.Context, q ParcelQuery) (*ParcelSearchR
 
 	params := url.Values{}
 	params.Set("f", "json")
+	offset := 0
 	if isByID {
 		params.Set("filter", fmt.Sprintf("dn_pk=%d", *q.DNPK))
 		params.Set("limit", "1")
 	} else {
-		params.Set("bbox", bbox.FormatOGC())
+		bboxWire := bbox.FormatOGC()
+		if _, err := ValidateWireBBox(bboxWire); err != nil {
+			return nil, err
+		}
+		params.Set("bbox", bboxWire)
 		params.Set("limit", strconv.Itoa(limit))
 		if q.Offset > 0 {
+			offset = q.Offset
 			params.Set("offset", strconv.Itoa(q.Offset))
 		}
 	}
@@ -369,9 +409,20 @@ func (c *Client) FindParcels(ctx context.Context, q ParcelQuery) (*ParcelSearchR
 	if err != nil {
 		return nil, err
 	}
+	if err := validateFeatureCollectionCounts(fc, LayerRecintos, limit, offset); err != nil {
+		return nil, err
+	}
 
-	if isByID && len(fc.Features) == 0 {
-		return nil, &NotFoundError{Message: fmt.Sprintf("SIGPAC enclosure not found for dn_pk=%d", *q.DNPK)}
+	if isByID {
+		if len(fc.Features) == 0 {
+			return nil, &NotFoundError{Message: fmt.Sprintf("SIGPAC enclosure not found for dn_pk=%d", *q.DNPK)}
+		}
+		if len(fc.Features) != 1 {
+			return nil, &UpstreamError{Message: fmt.Sprintf("SIGPAC returned %d features for exact dn_pk=%d lookup (expected 1)", len(fc.Features), *q.DNPK)}
+		}
+		if fc.NumberMatched != nil && *fc.NumberMatched != 1 {
+			return nil, &UpstreamError{Message: fmt.Sprintf("SIGPAC reported numberMatched=%d for exact dn_pk=%d lookup (expected 1)", *fc.NumberMatched, *q.DNPK)}
+		}
 	}
 
 	parcels := make([]ParcelFeature, 0, len(fc.Features))
@@ -379,8 +430,14 @@ func (c *Client) FindParcels(ctx context.Context, q ParcelQuery) (*ParcelSearchR
 		parcels = append(parcels, normalizeParcelFeature(f, q.IncludeGeometry))
 	}
 
+	if isByID {
+		if parcels[0].DNPK == nil || *parcels[0].DNPK != *q.DNPK {
+			return nil, &UpstreamError{Message: fmt.Sprintf("SIGPAC returned enclosure with missing or mismatched dn_pk for exact lookup dn_pk=%d", *q.DNPK)}
+		}
+	}
+
 	var warnings []string
-	truncated, truncWarn := checkTruncation(LayerRecintos, fc.NumberMatched, fc.NumberReturned, len(parcels))
+	truncated, truncWarn := checkTruncation(LayerRecintos, fc.NumberMatched, fc.NumberReturned, len(parcels), fc.HasNextLink)
 	if truncWarn != "" {
 		warnings = append(warnings, truncWarn)
 	}
@@ -407,9 +464,13 @@ func (c *Client) FindCrops(ctx context.Context, q SpatialQuery) (*CropSearchResu
 		return nil, err
 	}
 
+	bboxWire := bbox.FormatOGC()
+	if _, err := ValidateWireBBox(bboxWire); err != nil {
+		return nil, err
+	}
 	params := url.Values{}
 	params.Set("f", "json")
-	params.Set("bbox", bbox.FormatOGC())
+	params.Set("bbox", bboxWire)
 	params.Set("limit", strconv.Itoa(limit))
 	if q.Offset > 0 {
 		params.Set("offset", strconv.Itoa(q.Offset))
@@ -423,6 +484,9 @@ func (c *Client) FindCrops(ctx context.Context, q SpatialQuery) (*CropSearchResu
 	if err != nil {
 		return nil, err
 	}
+	if err := validateFeatureCollectionCounts(fc, LayerCultivoDeclarado, limit, q.Offset); err != nil {
+		return nil, err
+	}
 
 	crops := make([]CropFeature, 0, len(fc.Features))
 	for _, f := range fc.Features {
@@ -430,7 +494,7 @@ func (c *Client) FindCrops(ctx context.Context, q SpatialQuery) (*CropSearchResu
 	}
 
 	var warnings []string
-	truncated, truncWarn := checkTruncation(LayerCultivoDeclarado, fc.NumberMatched, fc.NumberReturned, len(crops))
+	truncated, truncWarn := checkTruncation(LayerCultivoDeclarado, fc.NumberMatched, fc.NumberReturned, len(crops), fc.HasNextLink)
 	if truncWarn != "" {
 		warnings = append(warnings, truncWarn)
 	}
@@ -461,6 +525,11 @@ func (c *Client) FindLandscape(ctx context.Context, kind string, q SpatialQuery)
 		return nil, err
 	}
 
+	bboxWire := bbox.FormatOGC()
+	if _, err := ValidateWireBBox(bboxWire); err != nil {
+		return nil, err
+	}
+
 	elements := make([]LandscapeFeature, 0)
 	perLayer := make([]LandscapeLayerCount, 0, len(layers))
 	var warnings []string
@@ -468,13 +537,15 @@ func (c *Client) FindLandscape(ctx context.Context, kind string, q SpatialQuery)
 	anyTruncated := false
 	allMatchedPresent := true
 	allReturnedPresent := true
+	matchedOverflow := false
+	returnedOverflow := false
 	totalMatched := 0
 	totalReturned := 0
 
 	for _, layer := range layers {
 		params := url.Values{}
 		params.Set("f", "json")
-		params.Set("bbox", bbox.FormatOGC())
+		params.Set("bbox", bboxWire)
 		params.Set("limit", strconv.Itoa(limit))
 		if q.Offset > 0 {
 			params.Set("offset", strconv.Itoa(q.Offset))
@@ -488,6 +559,9 @@ func (c *Client) FindLandscape(ctx context.Context, kind string, q SpatialQuery)
 		if err != nil {
 			return nil, err
 		}
+		if err := validateFeatureCollectionCounts(fc, layer, limit, q.Offset); err != nil {
+			return nil, err
+		}
 		if timeStamp == "" && fc.TimeStamp != "" {
 			timeStamp = fc.TimeStamp
 		}
@@ -496,7 +570,7 @@ func (c *Client) FindLandscape(ctx context.Context, kind string, q SpatialQuery)
 			elements = append(elements, normalizeLandscapeFeature(layer, f, q.IncludeGeometry))
 		}
 
-		trunc, truncWarn := checkTruncation(layer, fc.NumberMatched, fc.NumberReturned, len(fc.Features))
+		trunc, truncWarn := checkTruncation(layer, fc.NumberMatched, fc.NumberReturned, len(fc.Features), fc.HasNextLink)
 		if trunc {
 			anyTruncated = true
 		}
@@ -505,12 +579,22 @@ func (c *Client) FindLandscape(ctx context.Context, kind string, q SpatialQuery)
 		}
 
 		if fc.NumberMatched != nil {
-			totalMatched += *fc.NumberMatched
+			if sum, ok := safeAddInt(totalMatched, *fc.NumberMatched); ok {
+				totalMatched = sum
+			} else {
+				allMatchedPresent = false
+				matchedOverflow = true
+			}
 		} else {
 			allMatchedPresent = false
 		}
 		if fc.NumberReturned != nil {
-			totalReturned += *fc.NumberReturned
+			if sum, ok := safeAddInt(totalReturned, *fc.NumberReturned); ok {
+				totalReturned = sum
+			} else {
+				allReturnedPresent = false
+				returnedOverflow = true
+			}
 		} else {
 			allReturnedPresent = false
 		}
@@ -523,6 +607,12 @@ func (c *Client) FindLandscape(ctx context.Context, kind string, q SpatialQuery)
 			Count:          len(fc.Features),
 			Truncated:      trunc,
 		})
+	}
+	if matchedOverflow {
+		warnings = append(warnings, "aggregate number_matched across landscape layers overflowed integer range and was omitted (inspect per_layer counts)")
+	}
+	if returnedOverflow {
+		warnings = append(warnings, "aggregate number_returned across landscape layers overflowed integer range and was omitted (inspect per_layer counts)")
 	}
 
 	var aggMatched, aggReturned *int
@@ -569,7 +659,11 @@ func (c *Client) CountFeatures(ctx context.Context, q CountQuery) (*CountResult,
 	if isProvince {
 		params.Set("filter", fmt.Sprintf("provincia=%d", *q.Province))
 	} else {
-		params.Set("bbox", bbox.FormatOGC())
+		bboxWire := bbox.FormatOGC()
+		if _, err := ValidateWireBBox(bboxWire); err != nil {
+			return nil, err
+		}
+		params.Set("bbox", bboxWire)
 	}
 
 	body, err := c.getJSON(ctx, c.ogcEndpoint("/collections/"+layer+"/items", params), "sigpac_count_"+layer)
@@ -580,10 +674,31 @@ func (c *Client) CountFeatures(ctx context.Context, q CountQuery) (*CountResult,
 	if err != nil {
 		return nil, err
 	}
+	if err := validateFeatureCollectionCounts(fc, layer, 1, 0); err != nil {
+		return nil, err
+	}
+
+	if isProvince && len(fc.Features) > 0 && fc.Features[0].Properties != nil {
+		if rawProv, ok := fc.Features[0].Properties["provincia"]; ok {
+			tp := trimJSONWhitespace(rawProv)
+			if len(tp) > 0 && !bytes.Equal(tp, []byte("null")) {
+				gotProv, perr := ParseExactJSONInt64(tp)
+				if perr != nil || gotProv != int64(*q.Province) {
+					return nil, &UpstreamError{Message: fmt.Sprintf("SIGPAC %s count sample returned conflicting province (expected %d)", layer, *q.Province)}
+				}
+			}
+		}
+	}
 
 	var warnings []string
 	if fc.NumberMatched == nil {
-		warnings = append(warnings, fmt.Sprintf("upstream %s response omitted numberMatched; count is unknown", layer))
+		if fc.HasNextLink {
+			warnings = append(warnings, fmt.Sprintf("upstream %s response omitted numberMatched (count is unknown), but advertised a rel=next continuation link beyond the %d-feature sample", layer, len(fc.Features)))
+		} else {
+			warnings = append(warnings, fmt.Sprintf("upstream %s response omitted numberMatched; total count is unknown (count queries request at most 1 sample feature)", layer))
+		}
+	} else if *fc.NumberMatched > len(fc.Features) {
+		warnings = append(warnings, fmt.Sprintf("count query on %s sampled %d of %d matched features (limit=1 sample only; number_matched=%d is the total matched count)", layer, len(fc.Features), *fc.NumberMatched, *fc.NumberMatched))
 	}
 
 	return &CountResult{
@@ -710,10 +825,10 @@ func (c *Client) doSingleGET(ctx context.Context, endpoint, routeLabel string) (
 	}
 
 	if resp.StatusCode == http.StatusInternalServerError || resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout {
-		return nil, 0, &UpstreamError{
+		return nil, -1, &nonRetryableError{err: &UpstreamError{
 			StatusCode: resp.StatusCode,
 			Message:    fmt.Sprintf("SIGPAC upstream server error on %s (HTTP %d)", routeLabel, resp.StatusCode),
-		}
+		}}
 	}
 
 	if resp.StatusCode != http.StatusOK {
@@ -782,7 +897,7 @@ func parseRetryAfterHeaders(values []string, now time.Time) (string, time.Durati
 	}
 	val := strings.TrimSpace(values[0])
 	if val == "" {
-		return "", 0, true
+		return "", -1, false
 	}
 	if len(val) > maxRetryAfterHintLen || HasInvalidInputText(val) {
 		return "", -1, false

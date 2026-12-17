@@ -441,7 +441,7 @@ func TestGeoJSONNormalizationAndDataHonesty(t *testing.T) {
 			if q.Get("filter") != "provincia=28" || q.Get("limit") != "1" || q.Get("f") != "json" {
 				t.Errorf("unexpected count query: %s", r.URL.RawQuery)
 			}
-			_, _ = w.Write([]byte(`{"type":"FeatureCollection","numberMatched":819959,"numberReturned":1,"features":[]}`))
+			_, _ = w.Write([]byte(`{"type":"FeatureCollection","numberMatched":819959,"numberReturned":1,"features":[{"type":"Feature","id":1,"geometry":{"type":"Point","coordinates":[-3.70,40.41]},"properties":{"dn_pk":1,"provincia":28}}]}`))
 		}))
 		defer srv.Close()
 

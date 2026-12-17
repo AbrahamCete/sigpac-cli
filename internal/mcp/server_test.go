@@ -57,11 +57,16 @@ func TestMCPHandshakeToolsListAndAllFiveTools(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/collections"):
 			_, _ = w.Write([]byte(`{"collections":[{"id":"recintos","title":"Recintos SIGPAC"}]}`))
 		case strings.Contains(r.URL.Path, "/recintos/items"):
-			if r.URL.Query().Get("filter") == "dn_pk=999" {
+			flt := r.URL.Query().Get("filter")
+			if flt == "dn_pk=999" {
 				_, _ = w.Write([]byte(`{"type":"FeatureCollection","numberMatched":0,"numberReturned":0,"features":[]}`))
 				return
 			}
-			_, _ = w.Write([]byte(`{"type":"FeatureCollection","numberMatched":10,"numberReturned":1,"features":[{"type":"Feature","id":1,"geometry":{"type":"Point","coordinates":[-3.785,37.775]},"properties":{"dn_pk":1,"provincia":23,"municipio":900}}]}`))
+			prov := "23"
+			if strings.HasPrefix(flt, "provincia=") {
+				prov = strings.TrimPrefix(flt, "provincia=")
+			}
+			_, _ = w.Write([]byte(`{"type":"FeatureCollection","numberMatched":10,"numberReturned":1,"features":[{"type":"Feature","id":1,"geometry":{"type":"Point","coordinates":[-3.785,37.775]},"properties":{"dn_pk":1,"provincia":` + prov + `,"municipio":900}}]}`))
 		case strings.Contains(r.URL.Path, "/cultivo_declarado/items"):
 			_, _ = w.Write([]byte(`{"type":"FeatureCollection","numberMatched":3,"numberReturned":1,"features":[{"type":"Feature","id":2,"geometry":{"type":"Point","coordinates":[-3.785,37.775]},"properties":{"dn_pk":2,"parc_producto":101,"parc_sistexp":"S"}}]}`))
 		case strings.Contains(r.URL.Path, "/elementos_paisaje_"):

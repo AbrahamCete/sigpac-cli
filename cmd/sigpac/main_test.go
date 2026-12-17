@@ -205,3 +205,102 @@ func TestMainMCPSIGTERMExitsPromptly(t *testing.T) {
 		t.Fatal("sigpac mcp hung after SIGTERM")
 	}
 }
+
+func TestMainCLISIGTERMExitsPromptlyDuringBlockedStdout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("SIGTERM semantics apply on Unix")
+	}
+	bin := buildTestBinary(t)
+
+	// Build a collections response whose JSON AND human-table renderings both exceed 100 KiB
+	// so both modes block on an unread 64 KiB stdout pipe.
+	var sb strings.Builder
+	sb.WriteString(`{"collections":[`)
+	pad := strings.Repeat("X", 1500)
+	for i := 0; i < 100; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(`{"id":"col_`)
+		sb.WriteString(strings.Repeat("a", 5))
+		sb.WriteString(`","title":"`)
+		sb.WriteString(pad)
+		sb.WriteString(`","extent":{"spatial":{"crs":"http://example.invalid/crs/`)
+		sb.WriteString(pad)
+		sb.WriteString(`"}}}`)
+	}
+	sb.WriteString(`]}`)
+	bigBody := []byte(sb.String())
+
+	served := make(chan struct{}, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(bigBody)
+		select {
+		case served <- struct{}{}:
+		default:
+		}
+	}))
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "json mode", args: []string{"collections"}},
+		{name: "human mode", args: []string{"collections", "--human"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outR, outW, err := os.Pipe()
+			if err != nil {
+				t.Fatalf("os.Pipe: %v", err)
+			}
+			defer outR.Close()
+			defer outW.Close()
+
+			cmd := exec.Command(bin, tc.args...)
+			cmd.Env = append(os.Environ(), "SIGPAC_BASE_URL="+srv.URL)
+			cmd.Stdout = outW
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+
+			if err := cmd.Start(); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			_ = outW.Close()
+
+			select {
+			case <-served:
+			case <-time.After(3 * time.Second):
+				_ = cmd.Process.Kill()
+				t.Fatal("timed out waiting for HTTP response to be served")
+			}
+
+			// Give the process a brief moment to block writing to the unread stdout pipe.
+			time.Sleep(50 * time.Millisecond)
+
+			if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+				t.Fatalf("Signal(SIGTERM): %v", err)
+			}
+
+			waitDone := make(chan error, 1)
+			go func() {
+				waitDone <- cmd.Wait()
+			}()
+
+			select {
+			case err := <-waitDone:
+				var exitErr *exec.ExitError
+				if !errors.As(err, &exitErr) {
+					t.Fatalf("expected non-zero exit after SIGTERM on blocked stdout, got %v (stderr=%q)", err, stderr.String())
+				}
+				if exitErr.ExitCode() != 1 {
+					t.Fatalf("expected exit code 1 on SIGTERM during blocked stdout, got %d (stderr=%q)", exitErr.ExitCode(), stderr.String())
+				}
+			case <-time.After(1 * time.Second):
+				_ = cmd.Process.Kill()
+				t.Fatal("CLI remained alive after SIGTERM with stalled stdout pipe")
+			}
+		})
+	}
+}

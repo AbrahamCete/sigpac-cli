@@ -35,7 +35,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	}
 
 	if len(args) == 0 {
-		if err := writeUsage(a.Stdout); err != nil {
+		if err := writeUsageContext(ctx, a.Stdout); err != nil {
 			return writeError(a.Stderr, false, err)
 		}
 		return ExitOK
@@ -49,14 +49,14 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		if len(rest) > 0 {
 			return writeError(a.Stderr, EffectiveHumanFlag(rest), &sigpac.ValidationError{Message: fmt.Sprintf("unexpected argument %q for %s", rest[0], cmd)})
 		}
-		if err := writeUsage(a.Stdout); err != nil {
+		if err := writeUsageContext(ctx, a.Stdout); err != nil {
 			return writeError(a.Stderr, false, err)
 		}
 		return ExitOK
 	case "help":
-		return a.runHelp(rest)
+		return a.runHelp(ctx, rest)
 	case "version", "--version":
-		return a.runVersion(rest)
+		return a.runVersion(ctx, rest)
 	case "collections":
 		return a.runCollections(ctx, rest)
 	case "parcel":
@@ -74,9 +74,9 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	}
 }
 
-func (a *App) runHelp(args []string) int {
+func (a *App) runHelp(ctx context.Context, args []string) int {
 	if len(args) == 0 {
-		if err := writeUsage(a.Stdout); err != nil {
+		if err := writeUsageContext(ctx, a.Stdout); err != nil {
 			return writeError(a.Stderr, false, err)
 		}
 		return ExitOK
@@ -91,13 +91,13 @@ func (a *App) runHelp(args []string) int {
 	if !ok {
 		return writeError(a.Stderr, false, &sigpac.ValidationError{Message: fmt.Sprintf("unknown help topic %q", args[0])})
 	}
-	if _, err := io.WriteString(a.Stdout, text); err != nil {
+	if err := writeBytesContext(ctx, a.Stdout, []byte(text)); err != nil {
 		return writeError(a.Stderr, false, err)
 	}
 	return ExitOK
 }
 
-func (a *App) runVersion(args []string) int {
+func (a *App) runVersion(ctx context.Context, args []string) int {
 	humanHint := EffectiveHumanFlag(args)
 	fs := newFlagSet("version")
 	var human bool
@@ -110,12 +110,13 @@ func (a *App) runVersion(args []string) int {
 		return writeError(a.Stderr, human, &sigpac.ValidationError{Message: fmt.Sprintf("unexpected argument %q", pos[0])})
 	}
 	if human {
-		if _, err := fmt.Fprintf(a.Stdout, "sigpac-cli %s\n", sanitizeText(a.Version)); err != nil {
+		line := fmt.Sprintf("sigpac-cli %s\n", sanitizeText(a.Version))
+		if err := writeBytesContext(ctx, a.Stdout, []byte(line)); err != nil {
 			return writeError(a.Stderr, true, err)
 		}
 		return ExitOK
 	}
-	if err := writeJSON(a.Stdout, map[string]string{"name": "sigpac-cli", "version": a.Version}); err != nil {
+	if err := writeJSONContext(ctx, a.Stdout, map[string]string{"name": "sigpac-cli", "version": a.Version}); err != nil {
 		return writeError(a.Stderr, false, err)
 	}
 	return ExitOK
@@ -166,12 +167,12 @@ func (a *App) runCollections(ctx context.Context, args []string) int {
 		return writeError(a.Stderr, human, err)
 	}
 	if human {
-		if err := renderCollectionsHuman(a.Stdout, res); err != nil {
+		if err := renderCollectionsHumanContext(ctx, a.Stdout, res); err != nil {
 			return writeError(a.Stderr, true, err)
 		}
 		return ExitOK
 	}
-	if err := writeJSON(a.Stdout, res); err != nil {
+	if err := writeJSONContext(ctx, a.Stdout, res); err != nil {
 		return writeError(a.Stderr, false, err)
 	}
 	return ExitOK
@@ -233,6 +234,9 @@ func (a *App) runParcel(ctx context.Context, args []string) int {
 	if len(pos) > 0 {
 		return writeError(a.Stderr, human, &sigpac.ValidationError{Message: fmt.Sprintf("parcel does not accept positional arguments (got %q)", pos[0])})
 	}
+	if includeGeom && human {
+		return writeError(a.Stderr, human, &sigpac.ValidationError{Message: "--include-geometry is only supported in JSON output mode (cannot be combined with --human)"})
+	}
 
 	var q sigpac.ParcelQuery
 	q.IncludeGeometry = includeGeom
@@ -260,12 +264,12 @@ func (a *App) runParcel(ctx context.Context, args []string) int {
 		return writeError(a.Stderr, human, err)
 	}
 	if human {
-		if err := renderParcelsHuman(a.Stdout, res); err != nil {
+		if err := renderParcelsHumanContext(ctx, a.Stdout, res); err != nil {
 			return writeError(a.Stderr, true, err)
 		}
 		return ExitOK
 	}
-	if err := writeJSON(a.Stdout, res); err != nil {
+	if err := writeJSONContext(ctx, a.Stdout, res); err != nil {
 		return writeError(a.Stderr, false, err)
 	}
 	return ExitOK
@@ -324,6 +328,9 @@ func (a *App) runCrops(ctx context.Context, args []string) int {
 	if len(pos) > 0 {
 		return writeError(a.Stderr, human, &sigpac.ValidationError{Message: fmt.Sprintf("crops does not accept positional arguments (got %q)", pos[0])})
 	}
+	if includeGeom && human {
+		return writeError(a.Stderr, human, &sigpac.ValidationError{Message: "--include-geometry is only supported in JSON output mode (cannot be combined with --human)"})
+	}
 
 	sq, err := buildSpatialQuery(bboxStr, latStr, lonStr, radiusStr, limitStr, offsetStr, includeGeom)
 	if err != nil {
@@ -340,12 +347,12 @@ func (a *App) runCrops(ctx context.Context, args []string) int {
 		return writeError(a.Stderr, human, err)
 	}
 	if human {
-		if err := renderCropsHuman(a.Stdout, res); err != nil {
+		if err := renderCropsHumanContext(ctx, a.Stdout, res); err != nil {
 			return writeError(a.Stderr, true, err)
 		}
 		return ExitOK
 	}
-	if err := writeJSON(a.Stdout, res); err != nil {
+	if err := writeJSONContext(ctx, a.Stdout, res); err != nil {
 		return writeError(a.Stderr, false, err)
 	}
 	return ExitOK
@@ -407,6 +414,9 @@ func (a *App) runLandscape(ctx context.Context, args []string) int {
 	if len(pos) > 0 {
 		return writeError(a.Stderr, human, &sigpac.ValidationError{Message: fmt.Sprintf("landscape does not accept positional arguments (got %q)", pos[0])})
 	}
+	if includeGeom && human {
+		return writeError(a.Stderr, human, &sigpac.ValidationError{Message: "--include-geometry is only supported in JSON output mode (cannot be combined with --human)"})
+	}
 	if _, _, err := sigpac.NormalizeLandscapeKind(kind); err != nil {
 		return writeError(a.Stderr, human, err)
 	}
@@ -426,12 +436,12 @@ func (a *App) runLandscape(ctx context.Context, args []string) int {
 		return writeError(a.Stderr, human, err)
 	}
 	if human {
-		if err := renderLandscapeHuman(a.Stdout, res); err != nil {
+		if err := renderLandscapeHumanContext(ctx, a.Stdout, res); err != nil {
 			return writeError(a.Stderr, true, err)
 		}
 		return ExitOK
 	}
-	if err := writeJSON(a.Stdout, res); err != nil {
+	if err := writeJSONContext(ctx, a.Stdout, res); err != nil {
 		return writeError(a.Stderr, false, err)
 	}
 	return ExitOK
@@ -504,22 +514,31 @@ func (a *App) runCount(ctx context.Context, args []string) int {
 		}
 		q.BBox = &b
 	}
-	if latStr != "" {
-		v, err := parseStrictDecimal(latStr, "lat")
+	if latStr != "" && lonStr != "" {
+		lat, lon, err := parseStrictSpainCoords(latStr, lonStr)
 		if err != nil {
 			return writeError(a.Stderr, human, err)
 		}
-		q.Lat = &v
-	}
-	if lonStr != "" {
-		v, err := parseStrictDecimal(lonStr, "lon")
-		if err != nil {
-			return writeError(a.Stderr, human, err)
+		q.Lat = &lat
+		q.Lon = &lon
+	} else {
+		if latStr != "" {
+			v, err := parseStrictDecimal(latStr, "lat")
+			if err != nil {
+				return writeError(a.Stderr, human, err)
+			}
+			q.Lat = &v
 		}
-		q.Lon = &v
+		if lonStr != "" {
+			v, err := parseStrictDecimal(lonStr, "lon")
+			if err != nil {
+				return writeError(a.Stderr, human, err)
+			}
+			q.Lon = &v
+		}
 	}
 	if radiusStr != "" {
-		v, err := parseStrictDecimal(radiusStr, "radius-m")
+		v, err := parseStrictRadius(radiusStr)
 		if err != nil {
 			return writeError(a.Stderr, human, err)
 		}
@@ -537,12 +556,12 @@ func (a *App) runCount(ctx context.Context, args []string) int {
 		return writeError(a.Stderr, human, err)
 	}
 	if human {
-		if err := renderCountHuman(a.Stdout, res); err != nil {
+		if err := renderCountHumanContext(ctx, a.Stdout, res); err != nil {
 			return writeError(a.Stderr, true, err)
 		}
 		return ExitOK
 	}
-	if err := writeJSON(a.Stdout, res); err != nil {
+	if err := writeJSONContext(ctx, a.Stdout, res); err != nil {
 		return writeError(a.Stderr, false, err)
 	}
 	return ExitOK
@@ -558,22 +577,31 @@ func buildSpatialQuery(bboxStr, latStr, lonStr, radiusStr, limitStr, offsetStr s
 		}
 		q.BBox = &b
 	}
-	if latStr != "" {
-		v, err := parseStrictDecimal(latStr, "lat")
+	if latStr != "" && lonStr != "" {
+		lat, lon, err := parseStrictSpainCoords(latStr, lonStr)
 		if err != nil {
 			return q, err
 		}
-		q.Lat = &v
-	}
-	if lonStr != "" {
-		v, err := parseStrictDecimal(lonStr, "lon")
-		if err != nil {
-			return q, err
+		q.Lat = &lat
+		q.Lon = &lon
+	} else {
+		if latStr != "" {
+			v, err := parseStrictDecimal(latStr, "lat")
+			if err != nil {
+				return q, err
+			}
+			q.Lat = &v
 		}
-		q.Lon = &v
+		if lonStr != "" {
+			v, err := parseStrictDecimal(lonStr, "lon")
+			if err != nil {
+				return q, err
+			}
+			q.Lon = &v
+		}
 	}
 	if radiusStr != "" {
-		v, err := parseStrictDecimal(radiusStr, "radius-m")
+		v, err := parseStrictRadius(radiusStr)
 		if err != nil {
 			return q, err
 		}
@@ -682,6 +710,23 @@ func parseStrictDecimal(raw, flagName string) (float64, error) {
 	return v, nil
 }
 
+func parseStrictSpainCoords(latRaw, lonRaw string) (float64, float64, error) {
+	if sigpac.HasInvalidInputText(latRaw) {
+		return 0, 0, &sigpac.ValidationError{Message: "invalid --lat: contains invalid UTF-8 or control characters"}
+	}
+	if sigpac.HasInvalidInputText(lonRaw) {
+		return 0, 0, &sigpac.ValidationError{Message: "invalid --lon: contains invalid UTF-8 or control characters"}
+	}
+	return sigpac.ValidateSpainCoordDecimals([]byte(strings.TrimSpace(latRaw)), []byte(strings.TrimSpace(lonRaw)))
+}
+
+func parseStrictRadius(raw string) (float64, error) {
+	if sigpac.HasInvalidInputText(raw) {
+		return 0, &sigpac.ValidationError{Message: "invalid --radius-m: contains invalid UTF-8 or control characters"}
+	}
+	return sigpac.ValidateRadiusDecimal([]byte(strings.TrimSpace(raw)))
+}
+
 // EffectiveHumanFlag mirrors Go's flag bool parsing (strconv.ParseBool, respecting "--")
 // so parse-error and early-env-error formatting match success formatting identically.
 func EffectiveHumanFlag(args []string) bool {
@@ -713,11 +758,13 @@ func isNegativeNumericToken(s string) bool {
 }
 
 // parseFlags allows flags and positional arguments in any order, strictly enforces "--",
-// rejects empty/whitespace values on EVERY value-flag occurrence, rejects invalid UTF-8 tokens,
-// and permits negative numeric values (e.g. -3.7038) on signed-numeric flags like --lon/--lat/--bbox.
+// rejects duplicate singleton flags across spelling aliases (-flag / --flag), rejects empty/whitespace
+// and invalid UTF-8/control values on EVERY value-flag occurrence, and permits negative numeric values
+// (e.g. -3.7038) on signed-numeric flags like --lon/--lat/--bbox.
 func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags, signedValFlags map[string]bool) ([]string, error) {
 	var flagArgs []string
 	var posArgs []string
+	seen := make(map[string]bool)
 
 	for i := 0; i < len(args); i++ {
 		tok := args[i]
@@ -736,26 +783,46 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags, signedValF
 			name := tok[:eq]
 			val := tok[eq+1:]
 			if valFlags[name] {
-				if !utf8.ValidString(val) {
-					return nil, &sigpac.ValidationError{Message: fmt.Sprintf("%s contains invalid UTF-8", canonicalFlagName(name))}
+				canon := canonicalFlagName(name)
+				if seen[canon] {
+					return nil, &sigpac.ValidationError{Message: fmt.Sprintf("duplicate flag %s", canon)}
+				}
+				seen[canon] = true
+				if !utf8.ValidString(val) || sigpac.HasInvalidInputText(val) {
+					return nil, &sigpac.ValidationError{Message: fmt.Sprintf("%s contains invalid UTF-8 or control characters", canon)}
 				}
 				if strings.TrimSpace(val) == "" {
-					return nil, &sigpac.ValidationError{Message: fmt.Sprintf("%s must not be empty", canonicalFlagName(name))}
+					return nil, &sigpac.ValidationError{Message: fmt.Sprintf("%s must not be empty", canon)}
 				}
 				flagArgs = append(flagArgs, tok)
 				continue
 			}
 			if boolFlags[name] {
+				canon := canonicalFlagName(name)
+				if seen[canon] {
+					return nil, &sigpac.ValidationError{Message: fmt.Sprintf("duplicate flag %s", canon)}
+				}
+				seen[canon] = true
 				flagArgs = append(flagArgs, tok)
 				continue
 			}
 			return nil, &sigpac.ValidationError{Message: fmt.Sprintf("unknown flag %q", name)}
 		}
 		if boolFlags[tok] {
+			canon := canonicalFlagName(tok)
+			if seen[canon] {
+				return nil, &sigpac.ValidationError{Message: fmt.Sprintf("duplicate flag %s", canon)}
+			}
+			seen[canon] = true
 			flagArgs = append(flagArgs, tok)
 			continue
 		}
 		if valFlags[tok] {
+			canon := canonicalFlagName(tok)
+			if seen[canon] {
+				return nil, &sigpac.ValidationError{Message: fmt.Sprintf("duplicate flag %s", canon)}
+			}
+			seen[canon] = true
 			if i+1 >= len(args) {
 				return nil, &sigpac.ValidationError{Message: fmt.Sprintf("flag %s requires a value", tok)}
 			}
@@ -764,11 +831,11 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags, signedValF
 			if !allowNeg && (next == "--" || (strings.HasPrefix(next, "-") && next != "-")) {
 				return nil, &sigpac.ValidationError{Message: fmt.Sprintf("flag %s requires a value (got option %q; pass %s=%s for a literal leading dash)", tok, next, tok, next)}
 			}
-			if !utf8.ValidString(next) {
-				return nil, &sigpac.ValidationError{Message: fmt.Sprintf("%s contains invalid UTF-8", canonicalFlagName(tok))}
+			if !utf8.ValidString(next) || sigpac.HasInvalidInputText(next) {
+				return nil, &sigpac.ValidationError{Message: fmt.Sprintf("%s contains invalid UTF-8 or control characters", canon)}
 			}
 			if strings.TrimSpace(next) == "" {
-				return nil, &sigpac.ValidationError{Message: fmt.Sprintf("%s must not be empty", canonicalFlagName(tok))}
+				return nil, &sigpac.ValidationError{Message: fmt.Sprintf("%s must not be empty", canon)}
 			}
 			flagArgs = append(flagArgs, tok+"="+next)
 			i++
@@ -784,7 +851,7 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags, signedValF
 	return posArgs, nil
 }
 
-func writeUsage(w io.Writer) error {
+func writeUsageContext(ctx context.Context, w io.Writer) error {
 	const usage = `sigpac — Spain FEGA/MAPA SIGPAC OGC API Features CLI & read-only stdio MCP server
 
 Usage:
@@ -810,8 +877,7 @@ Exit codes:
   2  Invalid arguments, coordinates outside Spain, excessive bbox/radius, or invalid SIGPAC_BASE_URL
   3  Requested dn_pk enclosure or resource not found
 `
-	_, err := io.WriteString(w, usage)
-	return err
+	return writeBytesContext(ctx, w, []byte(usage))
 }
 
 func commandHelpText(cmd string) (string, bool) {
@@ -820,19 +886,24 @@ func commandHelpText(cmd string) (string, bool) {
 		return "Usage: sigpac collections [--human] [--timeout 25s]\n" +
 			"List OGC API Features collections published by FEGA/MAPA SIGPAC (CC-BY 4.0).\n", true
 	case "parcel":
-		return "Usage: sigpac parcel (--dn-pk <id> | --bbox <minLon,minLat,maxLon,maxLat> | --lat <deg> --lon <deg> [--radius-m 100])\n" +
-			"       [--limit 10] [--offset 0] [--include-geometry] [--human] [--timeout 25s]\n" +
+		return "Usage:\n" +
+			"  sigpac parcel --dn-pk <id> [--include-geometry | --human] [--timeout 25s]\n" +
+			"  sigpac parcel (--bbox <minLon,minLat,maxLon,maxLat> | --lat <deg> --lon <deg> [--radius-m 100])\n" +
+			"                [--limit 10] [--offset 0] [--include-geometry | --human] [--timeout 25s]\n" +
 			"Query agricultural enclosures from the 'recintos' collection.\n" +
+			"Mode restrictions: --dn-pk is an exact lookup (--offset is disallowed; --limit must be omitted or 1).\n" +
 			"Spatial guards: Spain bounds lat [26.0, 45.0], lon [-20.0, 6.0]; radius 1..1000 m; max bbox span 0.05° x 0.05°.\n" +
-			"Raw GeoJSON polygon coordinates are omitted by default (compact type, centroid, bbox returned; pass --include-geometry to opt in).\n", true
+			"Output: raw GeoJSON coordinates are omitted by default (compact type, centroid, bbox returned). --include-geometry is JSON-only and cannot be combined with --human.\n", true
 	case "crops":
 		return "Usage: sigpac crops (--bbox <minLon,minLat,maxLon,maxLat> | --lat <deg> --lon <deg> [--radius-m 100])\n" +
-			"       [--limit 10] [--offset 0] [--include-geometry] [--human] [--timeout 25s]\n" +
-			"Query declared crops from the 'cultivo_declarado' collection within a validated small spatial area.\n", true
+			"       [--limit 10] [--offset 0] [--include-geometry | --human] [--timeout 25s]\n" +
+			"Query declared crops from the 'cultivo_declarado' collection within a validated small spatial area.\n" +
+			"Output: --include-geometry is JSON-only and cannot be combined with --human.\n", true
 	case "landscape":
 		return "Usage: sigpac landscape (--bbox <minLon,minLat,maxLon,maxLat> | --lat <deg> --lon <deg> [--radius-m 100])\n" +
-			"       [--kind area|linea|punto|all] [--limit 10] [--offset 0] [--include-geometry] [--human] [--timeout 25s]\n" +
-			"Query landscape elements from elementos_paisaje_area, elementos_paisaje_linea, and/or elementos_paisaje_punto.\n", true
+			"       [--kind area|linea|punto|all] [--limit 10] [--offset 0] [--include-geometry | --human] [--timeout 25s]\n" +
+			"Query landscape elements from elementos_paisaje_area, elementos_paisaje_linea, and/or elementos_paisaje_punto.\n" +
+			"Output: --include-geometry is JSON-only and cannot be combined with --human.\n", true
 	case "count":
 		return "Usage: sigpac count --layer <layer> (--province <1..52> | --bbox <minLon,minLat,maxLon,maxLat> | --lat <deg> --lon <deg> [--radius-m 100])\n" +
 			"       [--human] [--timeout 25s]\n" +
